@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rover-esp32"
+version = "0.1.0"
+description = "Classe Rover: vídeo, motores, giroscópio e ajustes da câmera do Rover ESP32"
+requires-python = ">=3.8"
+dependencies = ["numpy", "opencv-python"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["server*"]

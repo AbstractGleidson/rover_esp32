@@ -3,6 +3,9 @@
 
   O que faz:
     1. Transmite o vídeo em MJPEG:  http://IP_DA_CAMERA:81/stream
+       Ajustes da câmera na porta 80 (mesma API do exemplo CameraWebServer da Espressif):
+           http://IP_DA_CAMERA/status                         -> JSON com os ajustes atuais
+           http://IP_DA_CAMERA/control?var=framesize&val=5    -> muda um ajuste (veja tratarControle)
     2. Anuncia-se na rede a cada 1 s (porta 4211):  "ROVER,<id>,CAMERA,<ip>,81"
     3. Escuta os anúncios do cérebro do MESMO robô e mostra no OLED:
            ROVER 1
@@ -42,9 +45,8 @@ const uint16_t PORTA_ANUNCIO = 4211;
 #define VIRAR_VERTICAL 0                // 1 se a imagem sair de cabeça para baixo
 #define ESPELHAR       0                // 1 se a imagem sair espelhada
 #define ENDERECO_OLED  0x3C             // alguns módulos usam 0x3D
-// =========================================================
 
-// Pinos da ESP32-CAM AI-Thinker (não mude)
+// Pinos da ESP32-CAM AI-Thinker 
 #define PWDN_GPIO_NUM   32
 #define RESET_GPIO_NUM  -1
 #define XCLK_GPIO_NUM    0
@@ -69,7 +71,9 @@ Adafruit_SSD1306 tela(128, 64, &Wire, -1);
 bool temTela = false;
 
 WiFiUDP udpAnuncio;
-httpd_handle_t servidor = NULL;
+httpd_handle_t servidor = NULL;        // vídeo, porta 81
+httpd_handle_t servidorAjustes = NULL;  // ajustes, porta 80 (separado: o vídeo ocupa o outro o tempo todo)
+const uint16_t PORTA_AJUSTES = 80;
 
 char ipCerebro[20] = "";
 uint32_t ultimoAnuncioCerebro = 0;
@@ -97,7 +101,7 @@ static esp_err_t tratarStream(httpd_req_t* req) {
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, parte, n);
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
     esp_camera_fb_return(fb);
-    if (res != ESP_OK) break;          // o PC fechou a conexão
+    if (res != ESP_OK) break; // o PC fechou a conexão
     quadrosEnviados++;
   }
   pcVendo = false;
@@ -110,14 +114,87 @@ static esp_err_t tratarRaiz(httpd_req_t* req) {
   return httpd_resp_send(req, txt, strlen(txt));
 }
 
+// --------- ajustes da câmera ---------
+static esp_err_t responderJSON(httpd_req_t* req, const char* json) {
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, json, strlen(json));
+}
+
+static esp_err_t tratarStatus(httpd_req_t* req) {
+  sensor_t* s = esp_camera_sensor_get();
+  char json[640];
+  if (!s) return responderJSON(req, "{\"erro\":\"sem camera\"}");
+  snprintf(json, sizeof(json),
+    "{\"sensor\":\"0x%04X\",\"framesize\":%u,\"quality\":%u,\"brightness\":%d,\"contrast\":%d,"
+    "\"saturation\":%d,\"sharpness\":%d,\"special_effect\":%u,\"wb_mode\":%u,\"awb\":%u,\"awb_gain\":%u,"
+    "\"aec\":%u,\"aec2\":%u,\"ae_level\":%d,\"aec_value\":%u,\"agc\":%u,\"agc_gain\":%u,"
+    "\"gainceiling\":%u,\"hmirror\":%u,\"vflip\":%u,\"led\":%d,\"fps\":%.1f}",
+    s->id.PID, s->status.framesize, s->status.quality, s->status.brightness, s->status.contrast,
+    s->status.saturation, s->status.sharpness, s->status.special_effect, s->status.wb_mode, s->status.awb,
+    s->status.awb_gain, s->status.aec, s->status.aec2, s->status.ae_level, s->status.aec_value, s->status.agc,
+    s->status.agc_gain, s->status.gainceiling, s->status.hmirror, s->status.vflip,
+    digitalRead(PINO_LED_FLASH), quadrosPorSegundo);
+  return responderJSON(req, json);
+}
+
+static esp_err_t tratarControle(httpd_req_t* req) {
+  char consulta[96], var[32], val[16];
+  if (httpd_req_get_url_query_str(req, consulta, sizeof(consulta)) != ESP_OK ||
+      httpd_query_key_value(consulta, "var", var, sizeof(var)) != ESP_OK ||
+      httpd_query_key_value(consulta, "val", val, sizeof(val)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "use /control?var=NOME&val=NUMERO");
+    return ESP_FAIL;
+  }
+  int v = atoi(val);
+  sensor_t* s = esp_camera_sensor_get();
+  int r = -1;
+  if      (!strcmp(var, "framesize"))      { if (v >= 0 && v <= FRAMESIZE_UXGA) r = s->set_framesize(s, (framesize_t)v); }
+  else if (!strcmp(var, "quality"))        r = s->set_quality(s, v);
+  else if (!strcmp(var, "brightness"))     r = s->set_brightness(s, v);
+  else if (!strcmp(var, "contrast"))       r = s->set_contrast(s, v);
+  else if (!strcmp(var, "saturation"))     r = s->set_saturation(s, v);
+  else if (!strcmp(var, "sharpness"))      r = s->set_sharpness(s, v);
+  else if (!strcmp(var, "special_effect")) r = s->set_special_effect(s, v);
+  else if (!strcmp(var, "wb_mode"))        r = s->set_wb_mode(s, v);
+  else if (!strcmp(var, "awb"))            r = s->set_whitebal(s, v);
+  else if (!strcmp(var, "awb_gain"))       r = s->set_awb_gain(s, v);
+  else if (!strcmp(var, "aec"))            r = s->set_exposure_ctrl(s, v);
+  else if (!strcmp(var, "aec2"))           r = s->set_aec2(s, v);
+  else if (!strcmp(var, "ae_level"))       r = s->set_ae_level(s, v);
+  else if (!strcmp(var, "aec_value"))      r = s->set_aec_value(s, v);
+  else if (!strcmp(var, "agc"))            r = s->set_gain_ctrl(s, v);
+  else if (!strcmp(var, "agc_gain"))       r = s->set_agc_gain(s, v);
+  else if (!strcmp(var, "gainceiling"))    r = s->set_gainceiling(s, (gainceiling_t)v);
+  else if (!strcmp(var, "hmirror"))        r = s->set_hmirror(s, v);
+  else if (!strcmp(var, "vflip"))          r = s->set_vflip(s, v);
+  else if (!strcmp(var, "led"))            { digitalWrite(PINO_LED_FLASH, v ? HIGH : LOW); r = 0; }
+  if (r != 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ajuste desconhecido ou valor fora da faixa");
+    return ESP_FAIL;
+  }
+  return responderJSON(req, "{\"ok\":true}");
+}
+
 void iniciarServidor() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = PORTA_VIDEO;
+  cfg.ctrl_port = 32769;
   httpd_uri_t uriStream = { "/stream", HTTP_GET, tratarStream, NULL };
   httpd_uri_t uriRaiz   = { "/",       HTTP_GET, tratarRaiz,   NULL };
   if (httpd_start(&servidor, &cfg) == ESP_OK) {
     httpd_register_uri_handler(servidor, &uriStream);
     httpd_register_uri_handler(servidor, &uriRaiz);
+  }
+  httpd_config_t cfgAjustes = HTTPD_DEFAULT_CONFIG();
+  cfgAjustes.server_port = PORTA_AJUSTES;
+  cfgAjustes.ctrl_port = 32768;
+  httpd_uri_t uriStatus   = { "/status",  HTTP_GET, tratarStatus,   NULL };
+  httpd_uri_t uriControle = { "/control", HTTP_GET, tratarControle, NULL };
+  if (httpd_start(&servidorAjustes, &cfgAjustes) == ESP_OK) {
+    httpd_register_uri_handler(servidorAjustes, &uriStatus);
+    httpd_register_uri_handler(servidorAjustes, &uriControle);
   }
 }
 
